@@ -6,11 +6,13 @@ reach its funding goal, using our tuned XGBoost model.
 Run with:  streamlit run app.py
 """
 import base64
+import time
 import joblib
 import nltk
 import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 import plotly.graph_objects as go
 from PIL import Image
 
@@ -47,6 +49,12 @@ BADGE_BG_MUTED = "rgba(255,255,255,0.06)"
 
 LOGO_PATH = "assets/logo.png"
 
+# Bucket edges must match scripts/05_similarity_lookup.py exactly.
+GOAL_EDGES = [0, 1_000, 5_000, 10_000, 25_000, 50_000, 100_000, float("inf")]
+GOAL_LABELS = ["< $1k", "$1k-5k", "$5k-10k", "$10k-25k", "$25k-50k", "$50k-100k", "$100k+"]
+DUR_EDGES = [0, 10, 20, 30, 45, 60, float("inf")]
+DUR_LABELS = ["<10d", "10-20d", "20-30d", "30-45d", "45-60d", "60d+"]
+
 # ---------------------------------------------------------------
 # Styling
 # ---------------------------------------------------------------
@@ -54,13 +62,42 @@ st.markdown(f"""
 <style>
 .stApp {{ background-color: {BG}; }}
 h1, h2, h3, h4 {{ font-family: Georgia, serif; color: {TEXT}; }}
+
+@keyframes fadeInUp {{ from {{ opacity: 0; transform: translateY(14px); }} to {{ opacity: 1; transform: none; }} }}
+@keyframes floatBlob {{
+    0%, 100% {{ transform: translate(0, 0) scale(1); }}
+    50% {{ transform: translate(24px, -26px) scale(1.1); }}
+}}
+@keyframes gradientShift {{
+    0% {{ background-position: 0% 50%; }}
+    50% {{ background-position: 100% 50%; }}
+    100% {{ background-position: 0% 50%; }}
+}}
+@keyframes pulseGlow {{
+    0%, 100% {{ box-shadow: 0 4px 14px rgba(99,102,241,0.35); }}
+    50% {{ box-shadow: 0 4px 26px rgba(99,102,241,0.65); }}
+}}
+@keyframes shimmer {{ 0% {{ left: -150%; }} 100% {{ left: 150%; }} }}
+@keyframes growBar {{ from {{ transform: scaleX(0); }} to {{ transform: scaleX(1); }} }}
+
 .hero {{
-    background: linear-gradient(135deg, {HERO_FROM} 0%, {HERO_TO} 100%);
+    background: linear-gradient(120deg, {HERO_FROM}, {HERO_TO}, {VIOLET}, {HERO_FROM});
+    background-size: 300% 300%;
+    animation: gradientShift 14s ease infinite;
     border-radius: 18px;
     padding: 32px 36px;
-    margin-bottom: 22px;
+    margin-bottom: 18px;
     box-shadow: 0 8px 24px rgba(79,70,229,0.18);
+    position: relative;
+    overflow: hidden;
 }}
+.hero::before, .hero::after {{
+    content: ""; position: absolute; border-radius: 50%; filter: blur(44px);
+    opacity: 0.35; animation: floatBlob 9s ease-in-out infinite; pointer-events: none;
+}}
+.hero::before {{ width: 160px; height: 160px; background: {VIOLET}; top: -50px; right: 8%; }}
+.hero::after {{ width: 200px; height: 200px; background: {TEAL}; bottom: -70px; left: 4%; animation-delay: 2.5s; }}
+
 .card {{
     background-color: {CARD};
     border-radius: 16px;
@@ -68,20 +105,36 @@ h1, h2, h3, h4 {{ font-family: Georgia, serif; color: {TEXT}; }}
     margin-bottom: 18px;
     border: 1px solid {BORDER};
     box-shadow: 0 2px 10px rgba(30,27,75,0.04);
+    animation: fadeInUp 0.55s ease both;
+    transition: transform 0.25s ease, box-shadow 0.25s ease, border-color 0.25s ease;
+}}
+.card:hover {{
+    transform: translateY(-4px);
+    box-shadow: 0 12px 30px rgba(99,102,241,0.2);
+    border-color: {PRIMARY};
 }}
 div[data-testid="stSidebar"] {{ background-color: {CARD}; border-right: 1px solid {BORDER}; }}
 div.stButton > button {{
     background: linear-gradient(90deg, {PRIMARY} 0%, {VIOLET} 100%);
     color: white; border: none; border-radius: 10px;
     font-weight: 600; padding: 0.65em 0; font-size: 16px;
-    box-shadow: 0 4px 14px rgba(99,102,241,0.35);
+    animation: pulseGlow 2.6s ease-in-out infinite;
+    transition: transform 0.15s ease;
 }}
-div.stButton > button:hover {{ opacity: 0.92; color: white; }}
+div.stButton > button:hover {{ opacity: 0.95; color: white; transform: translateY(-1px); }}
+div.stButton > button:active {{ transform: scale(0.97); }}
 hr {{ border-color: {BORDER}; }}
 .badge {{
     display: inline-block; padding: 3px 10px; border-radius: 999px;
     font-size: 12px; font-weight: 600; background: {BADGE_BG}; color: {PRIMARY_DARK};
+    position: relative; overflow: hidden;
 }}
+.badge::before {{
+    content: ""; position: absolute; top: 0; left: -150%; width: 50%; height: 100%;
+    background: linear-gradient(120deg, transparent, rgba(255,255,255,0.4), transparent);
+    animation: shimmer 3.2s ease-in-out infinite;
+}}
+.growbar {{ transform-origin: left; animation: growBar 1.1s cubic-bezier(.2,.8,.2,1) both; }}
 </style>
 """, unsafe_allow_html=True)
 
@@ -95,6 +148,11 @@ def load_model():
 def load_category_benchmarks():
     df = pd.read_csv("data/category_benchmarks.csv", index_col="category")
     return df["success_rate"].sort_values(ascending=False)
+
+
+@st.cache_data
+def load_similarity_benchmarks():
+    return pd.read_csv("data/similarity_benchmarks.csv")
 
 
 @st.cache_data
@@ -134,6 +192,7 @@ num_ranges = bundle["num_ranges"]
 test_accuracy = bundle["test_accuracy"]
 vague_pitch_words = bundle["vague_pitch_words"]
 category_benchmarks = load_category_benchmarks()
+similarity_benchmarks = load_similarity_benchmarks()
 sia = get_sentiment_analyzer()
 
 
@@ -144,33 +203,67 @@ def predict(inputs: dict) -> float:
     return float(model.predict_proba(row)[0, 1])
 
 
+def _bucket_for(value: float, edges: list, labels: list) -> str:
+    for lo, hi, label in zip(edges[:-1], edges[1:], labels):
+        if lo <= value < hi:
+            return label
+    return labels[-1]
+
+
+def find_similar_campaigns(category: str, goal: float, duration_days: float, sim_df: pd.DataFrame):
+    """Looks up the precomputed (category, goal bucket, duration bucket) success
+    rate; falls back to the whole category if that exact bucket has too few
+    historical campaigns to be reliable."""
+    gb = _bucket_for(goal, GOAL_EDGES, GOAL_LABELS)
+    db = _bucket_for(duration_days, DUR_EDGES, DUR_LABELS)
+    exact = sim_df[(sim_df["category"] == category) & (sim_df["goal_bucket"] == gb) & (sim_df["duration_bucket"] == db)]
+    if not exact.empty:
+        return float(exact.iloc[0]["success_rate"]), int(exact.iloc[0]["count"]), gb, db
+    same_cat = sim_df[sim_df["category"] == category]
+    if not same_cat.empty:
+        weighted = float((same_cat["success_rate"] * same_cat["count"]).sum() / same_cat["count"].sum())
+        return weighted, int(same_cat["count"].sum()), None, None
+    return None, 0, None, None
+
+
 def generate_recommendations(base_inputs: dict, current_prob: float, num_ranges: dict) -> list:
-    """Tests a few realistic changes one at a time (holding everything else
-    fixed) and returns the ones that would meaningfully raise the odds,
-    ranked by impact — i.e. the founder's biggest levers / weakest points."""
+    """Sweeps a realistic range of values for each lever (holding everything
+    else fixed) and keeps the best value found per lever — a true per-lever
+    optimization rather than a few fixed guesses, so the advice actually
+    varies with the scenario instead of always being 'lower the goal'."""
     candidates = []
 
+    def best_over(field, values, label, action_fmt):
+        values = [v for v in values if v != base_inputs[field]]
+        if not values:
+            return None
+        probs = {v: predict({**base_inputs, field: v, "staff_pick": 0}) for v in values}
+        best_v = max(probs, key=probs.get)
+        if probs[best_v] - current_prob > 0.01:
+            return {"factor": label, "action": action_fmt(best_v), "prob": probs[best_v]}
+        return None
+
     goal = base_inputs["goal"]
-    lower_goal = max(num_ranges["goal"][0], goal / 2)
-    if lower_goal < goal * 0.95:
-        p = predict({**base_inputs, "goal": lower_goal, "staff_pick": 0})
-        candidates.append({
-            "factor": "Funding goal", "action": f"Lower your goal to ~${lower_goal:,.0f} (from ${goal:,.0f})",
-            "prob": p,
-        })
+    goal_min, _, goal_max = num_ranges["goal"]
+    if goal > max(goal_min, 100):
+        goal_values = np.geomspace(max(goal_min, 100), goal, 15)
+        rec = best_over("goal", goal_values, "Funding goal",
+                         lambda v: f"Lower your goal to ~${v:,.0f} (from ${goal:,.0f})")
+        if rec:
+            candidates.append(rec)
 
     duration = base_inputs["duration_days"]
-    if duration > 15:
-        p = predict({**base_inputs, "duration_days": 12, "staff_pick": 0})
-        candidates.append({
-            "factor": "Campaign duration", "action": f"Shorten your campaign to ~12 days (from {duration})",
-            "prob": p,
-        })
+    dur_min, _, dur_max = num_ranges["duration_days"]
+    dur_values = [d for d in [7, 10, 12, 15, 20, 25, 30, 35, 45, 60] if dur_min <= d <= min(dur_max, 90)]
+    rec = best_over("duration_days", dur_values, "Campaign duration",
+                     lambda v: f"{'Shorten' if v < duration else 'Lengthen'} your campaign to ~{int(v)} days (from {duration})")
+    if rec:
+        candidates.append(rec)
 
     current_month = base_inputs["month"]
     month_probs = {m: predict({**base_inputs, "month": m, "staff_pick": 0}) for m in range(1, 13)}
     best_month = max(month_probs, key=month_probs.get)
-    if best_month != current_month and month_probs[best_month] > month_probs[current_month] + 0.01:
+    if best_month != current_month and month_probs[best_month] - current_prob > 0.01:
         month_name = pd.Timestamp(2026, best_month, 1).strftime("%B")
         candidates.append({
             "factor": "Launch month", "action": f"Launch in {month_name} instead",
@@ -178,13 +271,12 @@ def generate_recommendations(base_inputs: dict, current_prob: float, num_ranges:
         })
 
     prep = base_inputs["prep_days"]
-    longer_prep = min(prep + 45, num_ranges["prep_days"][2])
-    if longer_prep > prep + 5:
-        p = predict({**base_inputs, "prep_days": longer_prep, "staff_pick": 0})
-        candidates.append({
-            "factor": "Preparation time", "action": f"Spend ~{int(longer_prep)} days prepping before launch (from {prep})",
-            "prob": p,
-        })
+    prep_min, _, prep_max = num_ranges["prep_days"]
+    prep_values = [p for p in [7, 14, 21, 30, 45, 60, 90, 120, 180] if prep_min <= p <= min(prep_max, 365) and p > prep]
+    rec = best_over("prep_days", prep_values, "Preparation time",
+                     lambda v: f"Spend ~{int(v)} days prepping before launch (from {prep})")
+    if rec:
+        candidates.append(rec)
 
     flagged_words = [w for w in vague_pitch_words if base_inputs.get(f"kw_{w}") == 1]
     if flagged_words:
@@ -235,12 +327,14 @@ def make_gauge(value: float, title: str) -> go.Figure:
     fig.update_layout(
         height=230, margin=dict(l=20, r=20, t=50, b=10),
         paper_bgcolor="rgba(0,0,0,0)", font={"color": TEXT},
+        transition={"duration": 700, "easing": "cubic-in-out"},
     )
     return fig
 
 
 def make_world_globe() -> go.Figure:
-    """Un-highlighted overview globe for the landing page."""
+    """Un-highlighted overview globe for the landing page. Drag it to spin —
+    Plotly's orthographic projection rotates live in the browser."""
     codes = list(COUNTRY_INFO.keys())
     lats = [COUNTRY_INFO[c][1] for c in codes]
     lons = [COUNTRY_INFO[c][2] for c in codes]
@@ -261,7 +355,7 @@ def make_world_globe() -> go.Figure:
     )
     fig.update_layout(
         height=360, margin=dict(l=0, r=0, t=0, b=0),
-        paper_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)", dragmode="orbit",
     )
     return fig
 
@@ -292,9 +386,39 @@ def make_globe(selected_country: str) -> go.Figure:
     )
     fig.update_layout(
         height=320, margin=dict(l=0, r=0, t=0, b=0),
-        paper_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)", dragmode="orbit",
     )
     return fig
+
+
+def animated_number_html(target: int, suffix: str, color: str, label: str, size: int = 72, height: int = 140) -> str:
+    """A big number that counts up from 0 on render, inside a tiny isolated
+    HTML component (so the animation actually executes — <script> tags inside
+    st.markdown are stripped by Streamlit's sanitizer, but components.html
+    renders real, executable JS in its own iframe)."""
+    return f"""
+    <html><body style="margin:0; background:{BG};">
+    <div style="text-align:center; font-family: Georgia, 'Segoe UI', sans-serif; padding:6px 0;">
+      <div id="n" style="font-size:{size}px; font-weight:800; color:{color}; line-height:1;">0{suffix}</div>
+      <div style="font-size:12px; color:{MUTED}; letter-spacing:0.06em; margin-top:6px;">{label}</div>
+    </div>
+    <script>
+    (function() {{
+        var el = document.getElementById('n');
+        var target = {target};
+        var start = null;
+        function step(ts) {{
+            if (!start) start = ts;
+            var p = Math.min((ts - start) / 1300, 1);
+            var eased = 1 - Math.pow(1 - p, 3);
+            el.textContent = Math.round(eased * target).toLocaleString() + "{suffix}";
+            if (p < 1) requestAnimationFrame(step);
+        }}
+        requestAnimationFrame(step);
+    }})();
+    </script>
+    </body></html>
+    """
 
 
 # ---------------------------------------------------------------
@@ -307,6 +431,44 @@ st.markdown(f"""
   — model trained on 598,740 past campaigns, {test_accuracy:.1%} test accuracy</p>
 </div>
 """, unsafe_allow_html=True)
+
+n_categories = len(cat_options["category"])
+n_countries = len(COUNTRY_INFO)
+stats_row = f"""
+<html><body style="margin:0; background:{BG};">
+<div style="display:flex; gap:12px; justify-content:center; flex-wrap:wrap; font-family: 'Segoe UI', sans-serif;">
+  {''.join(f'''
+  <div style="text-align:center; min-width:130px;">
+    <div id="s{i}" style="font-size:28px; font-weight:800; color:{color};">0{suf}</div>
+    <div style="font-size:11px; color:{MUTED}; letter-spacing:0.05em;">{lbl}</div>
+  </div>''' for i, (color, suf, lbl) in enumerate([
+      (PRIMARY_DARK, "", "CAMPAIGNS ANALYZED"),
+      (TEAL, "%", "MODEL ACCURACY"),
+      (VIOLET, "", "COUNTRIES COVERED"),
+      (AMBER, "", "CATEGORIES"),
+  ]))}
+</div>
+<script>
+function animateCount(id, target, suffix, duration) {{
+    var el = document.getElementById(id);
+    var start = null;
+    function step(ts) {{
+        if (!start) start = ts;
+        var p = Math.min((ts - start) / duration, 1);
+        var eased = 1 - Math.pow(1 - p, 3);
+        el.textContent = Math.round(eased * target).toLocaleString() + suffix;
+        if (p < 1) requestAnimationFrame(step);
+    }}
+    requestAnimationFrame(step);
+}}
+animateCount('s0', 598740, '', 1500);
+animateCount('s1', {round(test_accuracy * 100)}, '%', 1500);
+animateCount('s2', {n_countries}, '', 1100);
+animateCount('s3', {n_categories}, '', 1100);
+</script>
+</body></html>
+"""
+components.html(stats_row, height=80)
 
 # ---------------------------------------------------------------
 # Sidebar — inputs
@@ -375,10 +537,23 @@ if not run:
         st.plotly_chart(make_world_globe(), use_container_width=True)
         st.markdown(f"""
         <p style="text-align:center; color:{MUTED}; font-size:13px; margin:-6px 0 6px;">
-        598,740 campaigns across 25 countries, 2009–2026</p>
+        598,740 campaigns across 25 countries, 2009–2026 · drag the globe to spin it</p>
         </div>
         """, unsafe_allow_html=True)
 else:
+    progress_placeholder = st.empty()
+    bar = progress_placeholder.progress(0, text="Reading your campaign plan...")
+    for pct, label in [
+        (20, "Reading your campaign plan..."),
+        (45, "Comparing against 598,740 historical campaigns..."),
+        (70, "Scoring with our tuned XGBoost model..."),
+        (90, "Simulating goal, duration and timing scenarios..."),
+        (100, "Done."),
+    ]:
+        bar.progress(pct, text=label)
+        time.sleep(0.2)
+    progress_placeholder.empty()
+
     blurb_feats = text_features(blurb_text)
     blurb_length = len(blurb_text.split()) if blurb_text else int(num_ranges.get("blurb_length", (0, 10, 10))[1])
 
@@ -390,6 +565,16 @@ else:
     }
     prob_not_picked = predict({**base_inputs, "staff_pick": 0})
     prob_picked = predict({**base_inputs, "staff_pick": 1})
+
+    if prob_not_picked >= 0.7:
+        st.balloons()
+
+    verdict_color = TEAL if prob_not_picked >= 0.6 else (AMBER if prob_not_picked >= 0.4 else RED_SOFT)
+    components.html(
+        animated_number_html(round(prob_not_picked * 100), "%", verdict_color,
+                              "YOUR REALISTIC SUCCESS PROBABILITY (NO STAFF PICK)"),
+        height=130,
+    )
 
     g1, g2 = st.columns(2)
     with g1:
@@ -456,6 +641,50 @@ else:
         st.caption(f"**{category}** historically succeeds {category_benchmarks[category]:.0%} of the time.")
 
     st.markdown("<br>", unsafe_allow_html=True)
+    st.markdown("#### Goal × Duration: where's your sweet spot?")
+    goal_grid = np.geomspace(max(goal_min, 500), min(goal_max, 150_000), 14)
+    dur_grid = np.linspace(max(dur_min, 5), min(dur_max, 60), 10)
+    heat_z = [[predict({**base_inputs, "goal": g, "duration_days": d, "staff_pick": 0}) * 100
+               for g in goal_grid] for d in dur_grid]
+    heat = go.Figure(go.Heatmap(
+        x=goal_grid, y=dur_grid, z=heat_z,
+        colorscale=[[0, RED_SOFT], [0.5, AMBER], [1, TEAL]],
+        colorbar=dict(title="Success %", tickcolor=MUTED, outlinewidth=0),
+        hovertemplate="Goal: $%{x:,.0f}<br>Duration: %{y:.0f}d<br>Success: %{z:.1f}%<extra></extra>",
+    ))
+    heat.add_trace(go.Scatter(
+        x=[goal], y=[duration_days], mode="markers", name="You", hoverinfo="skip",
+        marker=dict(size=18, color="white", symbol="star", line=dict(width=2, color=PRIMARY)),
+    ))
+    heat.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor=CARD, font={"color": TEXT},
+        xaxis=dict(type="log", title="Funding goal", gridcolor=BORDER),
+        yaxis=dict(title="Duration (days)", gridcolor=BORDER),
+        margin=dict(l=10, r=10, t=10, b=10), height=360, showlegend=False,
+    )
+    st.plotly_chart(heat, use_container_width=True)
+    st.caption("The star marks your current plan. Greener = higher modeled success probability for that "
+               "goal/duration combination (staff pick excluded) — hover any cell for its exact value.")
+
+    st.markdown("<br>", unsafe_allow_html=True)
+    sim_rate, sim_count, sim_gb, sim_db = find_similar_campaigns(category, goal, duration_days, similarity_benchmarks)
+    if sim_rate is not None and sim_count > 0:
+        bucket_text = f"same category, {sim_gb} goal, {sim_db} duration" if sim_gb else "same category"
+        sim_color = TEAL if sim_rate >= 0.5 else RED_SOFT
+        st.markdown(f"""
+        <div class="card">
+          <span class="badge">SIMILAR PAST CAMPAIGNS</span>
+          <p style="margin:10px 0 6px; color:{MUTED}; font-size:14px;">{sim_count:,} historical campaigns like
+          yours ({bucket_text}):</p>
+          <div style="background:{CARD_ALT}; border-radius:8px; height:14px; overflow:hidden; margin-bottom:8px;">
+            <div class="growbar" style="height:100%; width:{sim_rate*100:.1f}%;
+                 background:linear-gradient(90deg,{PRIMARY},{TEAL});"></div>
+          </div>
+          <p style="margin:0; font-size:22px; font-weight:700; color:{sim_color};">{sim_rate:.0%} succeeded</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+    st.markdown("<br>", unsafe_allow_html=True)
     recommendations = generate_recommendations(
         {**base_inputs, "staff_pick": 0}, prob_not_picked, num_ranges
     )
@@ -467,7 +696,7 @@ else:
             badge_color = PRIMARY_DARK if i == 0 else MUTED
             row_parts.append(
                 f'<div style="display:flex; justify-content:space-between; align-items:center; '
-                f'padding:14px 0; border-bottom:1px solid {BORDER};">'
+                f'padding:14px 0; border-bottom:1px solid {BORDER}; animation: fadeInUp 0.5s ease {0.15*i:.2f}s both;">'
                 f'<div style="max-width:78%;">'
                 f'<span class="badge" style="background:{badge_bg}; color:{badge_color};">{tag}</span>'
                 f'<p style="margin:8px 0 2px; font-weight:600; color:{TEXT};">{rec["factor"]}</p>'
@@ -482,16 +711,17 @@ else:
         card_html = (
             f'<div class="card"><span class="badge">RECOMMENDATIONS</span>'
             f'<p style="margin:10px 0 4px; color:{MUTED}; font-size:14px;">Changes to your plan that would most '
-            f'improve your realistic (non-featured) odds, tested one at a time:</p>{rows}</div>'
+            f'improve your realistic (non-featured) odds — each one is the single best value found by testing a '
+            f'realistic range for that lever, not a fixed guess:</p>{rows}</div>'
         )
         st.markdown(card_html, unsafe_allow_html=True)
     else:
         st.markdown(f"""
         <div class="card">
           <span class="badge">RECOMMENDATIONS</span>
-          <p style="margin:10px 0 0; color:{MUTED};">We tested lowering your goal, shortening your duration,
-          changing your launch month, and prepping longer — none would meaningfully raise your odds further.
-          Your plan already looks well-optimized on the factors we can test.</p>
+          <p style="margin:10px 0 0; color:{MUTED};">We tested a realistic range of goals, durations, launch months,
+          and prep times — none would meaningfully raise your odds further. Your plan already looks
+          well-optimized on the factors we can test.</p>
         </div>
         """, unsafe_allow_html=True)
 
